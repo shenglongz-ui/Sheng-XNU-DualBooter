@@ -1,8 +1,8 @@
 name: build-unixnu-root
-# Builds unixnu-root.raw.img (SHNGROOT v2 + verified .vroot tables) on a GitHub
-# macOS runner so Windows users do not need macOS /usr/bin/aea or hdiutil locally.
-# Note: does NOT contain or redistribute any Apple files in the repository; it
-# fetches directly from the official Apple CDN URL pinned in UniXNU's profile.
+# Builds unixnu-root.raw.img (SHNGROOT v2 + verified .vroot tables) on ubuntu-latest
+# (pure Linux: blacktop/ipsw + lzfse + UniXNU udif.py — ZERO macOS runner queue!)
+# or optionally on a macOS runner. Fetches directly from Apple's official CDN URL
+# pinned in UniXNU's profile; contains zero Apple files in the repository.
 
 on:
   workflow_dispatch:
@@ -18,10 +18,10 @@ on:
         type: string
         default: "128"
       runner:
-        description: "GitHub macOS runner (Intel avoids arm64 capacity timeouts)"
+        description: "Runner OS (ubuntu-latest starts in seconds and avoids macOS queues)"
         type: choice
-        options: ["macos-26-intel", "macos-15-intel", "macos-26", "macos-15"]
-        default: "macos-26-intel"
+        options: ["ubuntu-latest", "macos-26", "macos-26-intel", "macos-15-intel"]
+        default: "ubuntu-latest"
 
 permissions:
   contents: read
@@ -42,13 +42,10 @@ jobs:
             exit 1
           fi
           df -h
-          # Free unneeded preinstalled simulators/runtimes only if free space < 65 GiB
-          AVAIL_KB=$(df -k . | awk 'NR==2 {print $4}')
-          AVAIL_GIB=$((AVAIL_KB / 1024 / 1024))
-          echo "Available disk space: ${AVAIL_GIB} GiB"
-          if [ "$AVAIL_GIB" -lt 65 ]; then
-            echo "Cleaning unused caches to make room for IPSW extraction..."
-            rm -rf /Users/runner/.cache /Users/runner/Library/Caches/CocoaPods || true
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            echo "Freeing unneeded runner packages for IPSW disk images..."
+            sudo docker image prune --all --force || true
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
             df -h
           fi
 
@@ -74,12 +71,52 @@ jobs:
         run: |
           python3 tools/patch_unixnu_sheng.py UniXNU-sheng --partition-gib "$MACOS_PARTITION_GIB"
 
-      - name: Set up Python 3.12
+      - name: Install tools on Linux (ipsw, lzfse, zstd)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake curl git zstd python3
+          python3 -c 'import sys; print(sys.version); assert sys.version_info >= (3, 11), "Python >= 3.11 required"'
+
+          # Install latest blacktop/ipsw Linux x86_64 binary
+          IPSW_URL=$(python3 - <<'PY'
+          import json, urllib.request
+          req = urllib.request.Request(
+              "https://api.github.com/repos/blacktop/ipsw/releases/latest",
+              headers={"User-Agent": "build-unixnu-root"},
+          )
+          rel = json.loads(urllib.request.urlopen(req, timeout=30).read())
+          for a in rel.get("assets", []):
+              n = a["name"].lower()
+              if n.endswith("_linux_x86_64.tar.gz") and "extras" not in n and "sbom" not in n:
+                  print(a["browser_download_url"])
+                  break
+          else:
+              raise SystemExit("No linux_x86_64.tar.gz asset found in latest blacktop/ipsw release")
+          PY
+          )
+          echo "Downloading ipsw from: $IPSW_URL"
+          curl -fSL "$IPSW_URL" -o /tmp/ipsw.tar.gz
+          sudo tar -xzf /tmp/ipsw.tar.gz -C /usr/local/bin ipsw
+          rm -f /tmp/ipsw.tar.gz
+          ipsw version
+
+          # Build Apple's reference lzfse CLI for UDIF LZFSE chunk decoding
+          git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse
+          cmake -S /tmp/lzfse -B /tmp/lzfse/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/lzfse/build -j"$(nproc)"
+          sudo install -m 0755 /tmp/lzfse/build/lzfse /usr/local/bin/lzfse
+          rm -rf /tmp/lzfse
+          command -v lzfse zstd ipsw
+
+      - name: Set up Python 3.12 on macOS
+        if: runner.os == 'macOS'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install tools (ipsw, zstd, python3)
+      - name: Install tools on macOS
+        if: runner.os == 'macOS'
         run: |
           brew install blacktop/tap/ipsw zstd
           python3 -c 'import sys; print(sys.version); assert sys.version_info >= (3, 11)'
@@ -87,33 +124,59 @@ jobs:
             command -v "$t" >/dev/null || [ -x "$t" ] || { echo "missing tool: $t" >&2; exit 1; }
           done
 
-      - name: Build unixnu-root.raw.img (and free .aea archives after decrypt)
+      - name: Build unixnu-root.raw.img (Linux ipsw fw aea OR macOS aea, freeing .aea after decrypt)
         env:
           OS_PROFILE: ${{ inputs.os }}
           MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
         run: |
-          # Remove .aea archives right after decryption so peak disk usage stays well inside runner limits.
           python3 - <<'PY'
           from pathlib import Path
           p = Path("UniXNU/scripts/unixnu/ipsw.py")
-          text = p.read_text()
-          old = "    return out\n\n\ndef _der("
-          new = "    path.unlink(missing_ok=True)\n    return out\n\n\ndef _der("
-          if old not in text:
-              raise SystemExit("ipsw.py layout changed; inspect decrypt_aea return before running")
-          p.write_text(text.replace(old, new, 1))
+          text = p.read_text(encoding="utf-8")
+
+          old_darwin_guard = (
+              "    if platform.system() != 'Darwin':\n"
+              "        raise Error(f'{path.name} is AEA encrypted; decrypting it needs macOS /usr/bin/aea')"
+          )
+          new_linux_aea = (
+              "    if platform.system() != 'Darwin':\n"
+              "        ipsw = tool('ipsw', 'install blacktop/ipsw Linux binary to decrypt .dmg.aea on Linux')\n"
+              "        log(f'ipsw: decrypting {path.name} on Linux via ipsw fw aea')\n"
+              "        result = subprocess.run([ipsw, 'fw', 'aea', str(path), '--output', str(path.parent)], capture_output=True, text=True)\n"
+              "        if result.returncode or not out.is_file():\n"
+              "            raise Error(f'ipsw fw aea failed for {path.name}: {(result.stderr or result.stdout).strip()[-400:]}')\n"
+              "        source = json.loads(path.with_suffix(path.suffix + '.json').read_text())\n"
+              "        record.write_text(json.dumps({'member': source.get('member'), 'aea_sha256': source.get('sha256'),\n"
+              "                                      'size': out.stat().st_size, 'sha256': sha256_file(out)}, indent=2) + '\\n')\n"
+              "        path.unlink(missing_ok=True)\n"
+              "        return out"
+          )
+          if old_darwin_guard not in text:
+              raise SystemExit("ipsw.py layout changed (Darwin guard not found)")
+          text = text.replace(old_darwin_guard, new_linux_aea, 1)
+
+          old_ret = "    return out\n\n\ndef _der("
+          new_ret = "    path.unlink(missing_ok=True)\n    return out\n\n\ndef _der("
+          if old_ret not in text:
+              raise SystemExit("ipsw.py layout changed (decrypt_aea return not found)")
+          text = text.replace(old_ret, new_ret, 1)
+
+          p.write_text(text, encoding="utf-8")
+          print("Patched UniXNU/scripts/unixnu/ipsw.py OK")
           PY
+
+          mkdir -p "$RUNNER_TEMP/root-out"
           python3 tools/make_unixnu_root.py \
             --unixnu UniXNU \
             --device UniXNU-sheng \
             --os "$OS_PROFILE" \
             --partition-gib "$MACOS_PARTITION_GIB" \
             --raw \
-            --output "$RUNNER_TEMP/unixnu-root.raw.img"
+            --output "$RUNNER_TEMP/root-out/unixnu-root.raw.img"
           # Delete intermediate IPSW & vroot caches immediately before compressing.
           rm -rf UniXNU/out/ipsw UniXNU/out/sheng
           df -h
-          ls -lh "$RUNNER_TEMP/unixnu-root.raw.img"
+          ls -lh "$RUNNER_TEMP/root-out/unixnu-root.raw.img"
 
       - name: Compress and split into uploadable parts
         env:
@@ -121,7 +184,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import hashlib, os, pathlib, subprocess
-          raw = pathlib.Path(os.environ["RUNNER_TEMP"]) / "unixnu-root.raw.img"
+          raw = pathlib.Path(os.environ["RUNNER_TEMP"]) / "root-out" / "unixnu-root.raw.img"
           parts_dir = pathlib.Path("parts")
           parts_dir.mkdir(exist_ok=True)
           part_limit = 1900 * 1024 * 1024
@@ -181,7 +244,7 @@ jobs:
           )
           print(f"wrote {len(sums)} parts")
           PY
-          rm -f "$RUNNER_TEMP/unixnu-root.raw.img"
+          rm -f "$RUNNER_TEMP/root-out/unixnu-root.raw.img"
           cat parts/SHA256SUMS
           ls -lh parts/
           df -h
