@@ -65,12 +65,6 @@ jobs:
           ref: main
           path: UniXNU-sheng
 
-      - name: Patch UniXNU-sheng geometry for unixnu partition
-        env:
-          MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
-        run: |
-          python3 tools/patch_unixnu_sheng.py UniXNU-sheng --partition-gib "$MACOS_PARTITION_GIB"
-
       - name: Install tools on Linux (ipsw, lzfse, zstd)
         if: runner.os == 'Linux'
         run: |
