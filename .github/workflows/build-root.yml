@@ -82,7 +82,7 @@ jobs:
           rel = json.loads(urllib.request.urlopen(req, timeout=30).read())
           for a in rel.get("assets", []):
               n = a["name"].lower()
-              if n.endswith("_linux_x86_64.tar.gz") and "extras" not in n and "sbom" not in n:
+              if n.startswith("ipsw_") and n.endswith("_linux_x86_64.tar.gz") and "extras" not in n and "sbom" not in n:
                   print(a["browser_download_url"])
                   break
           else:
