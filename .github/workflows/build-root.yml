@@ -1,0 +1,272 @@
+name: build-unixnu-root
+# Builds unixnu-root.raw.img (SHNGROOT v2 + verified .vroot tables) on a GitHub
+# macOS runner so Windows users do not need macOS /usr/bin/aea or hdiutil locally.
+# Note: does NOT contain or redistribute any Apple files in the repository; it
+# fetches directly from the official Apple CDN URL pinned in UniXNU's profile.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile passed to make_unixnu_root.py"
+        type: choice
+        options: ["macos-27"]
+        default: "macos-27"
+      macos_partition_gib:
+        description: "Must match package-dualboot and partition.py (integer >= 64)"
+        required: true
+        type: string
+        default: "128"
+
+permissions:
+  contents: read
+
+jobs:
+  build-root:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: Check disk space and validate inputs
+        env:
+          MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
+        run: |
+          if ! [[ "$MACOS_PARTITION_GIB" =~ ^[0-9]+$ ]] || [ "$MACOS_PARTITION_GIB" -lt 64 ]; then
+            echo "::error::macos_partition_gib must be an integer >= 64, got '$MACOS_PARTITION_GIB'" >&2
+            exit 1
+          fi
+          df -h
+          # Free unneeded preinstalled simulators/runtimes only if free space < 65 GiB
+          AVAIL_KB=$(df -k . | awk 'NR==2 {print $4}')
+          AVAIL_GIB=$((AVAIL_KB / 1024 / 1024))
+          echo "Available disk space: ${AVAIL_GIB} GiB"
+          if [ "$AVAIL_GIB" -lt 65 ]; then
+            echo "Cleaning unused caches to make room for IPSW extraction..."
+            rm -rf /Users/runner/.cache /Users/runner/Library/Caches/CocoaPods || true
+            df -h
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Check out official UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+
+      - name: Check out official UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: main
+          path: UniXNU-sheng
+
+      - name: Patch UniXNU-sheng geometry for unixnu partition
+        env:
+          MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
+        run: |
+          python3 tools/patch_unixnu_sheng.py UniXNU-sheng --partition-gib "$MACOS_PARTITION_GIB"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools (ipsw, zstd, python3)
+        run: |
+          brew install blacktop/tap/ipsw zstd
+          python3 -c 'import sys; print(sys.version); assert sys.version_info >= (3, 11)'
+          for t in ipsw zstd /usr/bin/aea /usr/bin/hdiutil; do
+            command -v "$t" >/dev/null || [ -x "$t" ] || { echo "missing tool: $t" >&2; exit 1; }
+          done
+
+      - name: Build unixnu-root.raw.img (and free .aea archives after decrypt)
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+          MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
+        run: |
+          # Remove .aea archives right after decryption so peak disk usage stays well inside runner limits.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("UniXNU/scripts/unixnu/ipsw.py")
+          text = p.read_text()
+          old = "    return out\n\n\ndef _der("
+          new = "    path.unlink(missing_ok=True)\n    return out\n\n\ndef _der("
+          if old not in text:
+              raise SystemExit("ipsw.py layout changed; inspect decrypt_aea return before running")
+          p.write_text(text.replace(old, new, 1))
+          PY
+          python3 tools/make_unixnu_root.py \
+            --unixnu UniXNU \
+            --device UniXNU-sheng \
+            --os "$OS_PROFILE" \
+            --partition-gib "$MACOS_PARTITION_GIB" \
+            --raw \
+            --output "$RUNNER_TEMP/unixnu-root.raw.img"
+          # Delete intermediate IPSW & vroot caches immediately before compressing.
+          rm -rf UniXNU/out/ipsw UniXNU/out/sheng
+          df -h
+          ls -lh "$RUNNER_TEMP/unixnu-root.raw.img"
+
+      - name: Compress and split into uploadable parts
+        env:
+          MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, pathlib, subprocess
+          raw = pathlib.Path(os.environ["RUNNER_TEMP"]) / "unixnu-root.raw.img"
+          parts_dir = pathlib.Path("parts")
+          parts_dir.mkdir(exist_ok=True)
+          part_limit = 1900 * 1024 * 1024
+          proc = subprocess.Popen(
+              ["zstd", "-T0", "-3", "--stdout", str(raw)],
+              stdout=subprocess.PIPE,
+          )
+          idx, written, h = 0, 0, hashlib.sha256()
+          out, sums = None, []
+          try:
+              while True:
+                  chunk = proc.stdout.read(8 * 1024 * 1024)
+                  if not chunk:
+                      break
+                  view = memoryview(chunk)
+                  pos = 0
+                  while pos < len(view):
+                      if out is None or written >= part_limit:
+                          if out is not None:
+                              out.close()
+                              sums.append((name, h.hexdigest()))
+                          name = f"unixnu-root.raw.img.zst.part-{idx:02d}"
+                          out = (parts_dir / name).open("wb")
+                          idx += 1
+                          written = 0
+                          h = hashlib.sha256()
+                      take = min(part_limit - written, len(view) - pos)
+                      seg = view[pos : pos + take]
+                      out.write(seg)
+                      h.update(seg)
+                      written += take
+                      pos += take
+              if out is not None:
+                  out.close()
+                  sums.append((name, h.hexdigest()))
+              rc = proc.wait()
+              if rc != 0:
+                  raise SystemExit(f"zstd exited with {rc}")
+          finally:
+              if out is not None and not out.closed:
+                  out.close()
+              if proc.poll() is None:
+                  proc.kill()
+                  proc.wait()
+          if not sums:
+              raise SystemExit("no output parts written")
+          (parts_dir / "SHA256SUMS").write_text(
+              "".join(f"{digest}  {name}\n" for name, digest in sums),
+              encoding="utf-8",
+              newline="\n",
+          )
+          gib = int(os.environ["MACOS_PARTITION_GIB"])
+          (parts_dir / "PARTITION_INFO.txt").write_text(
+              f"partition_gib={gib}\npartition_bytes={gib * 1073741824}\n",
+              encoding="utf-8",
+              newline="\n",
+          )
+          print(f"wrote {len(sums)} parts")
+          PY
+          rm -f "$RUNNER_TEMP/unixnu-root.raw.img"
+          cat parts/SHA256SUMS
+          ls -lh parts/
+          df -h
+
+      - name: Upload checksums and partition info
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-meta
+          path: |
+            parts/SHA256SUMS
+            parts/PARTITION_INFO.txt
+          retention-days: 3
+
+      - name: Upload part-00
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-00') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-00
+          path: parts/unixnu-root.raw.img.zst.part-00
+          retention-days: 3
+          compression-level: 0
+      - name: Upload part-01
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-01') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-01
+          path: parts/unixnu-root.raw.img.zst.part-01
+          retention-days: 3
+          compression-level: 0
+      - name: Upload part-02
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-02') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-02
+          path: parts/unixnu-root.raw.img.zst.part-02
+          retention-days: 3
+          compression-level: 0
+      - name: Upload part-03
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-03') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-03
+          path: parts/unixnu-root.raw.img.zst.part-03
+          retention-days: 3
+          compression-level: 0
+      - name: Upload part-04
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-04') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-04
+          path: parts/unixnu-root.raw.img.zst.part-04
+          retention-days: 3
+          compression-level: 0
+      - name: Upload part-05
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-05') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-05
+          path: parts/unixnu-root.raw.img.zst.part-05
+          retention-days: 3
+          compression-level: 0
+      - name: Upload part-06
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-06') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-06
+          path: parts/unixnu-root.raw.img.zst.part-06
+          retention-days: 3
+          compression-level: 0
+      - name: Upload part-07
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-07') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-07
+          path: parts/unixnu-root.raw.img.zst.part-07
+          retention-days: 3
+          compression-level: 0
+      - name: Upload part-08
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-08') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-08
+          path: parts/unixnu-root.raw.img.zst.part-08
+          retention-days: 3
+          compression-level: 0
+      - name: Upload part-09
+        if: hashFiles('parts/unixnu-root.raw.img.zst.part-09') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-09
+          path: parts/unixnu-root.raw.img.zst.part-09
+          retention-days: 3
+          compression-level: 0
