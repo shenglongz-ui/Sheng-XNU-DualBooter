@@ -97,7 +97,7 @@ jobs:
 
           # Build Apple's reference lzfse CLI for UDIF LZFSE chunk decoding
           git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse
-          cmake -S /tmp/lzfse -B /tmp/lzfse/build -DCMAKE_BUILD_TYPE=Release
+          cmake -S /tmp/lzfse -B /tmp/lzfse/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build /tmp/lzfse/build -j"$(nproc)"
           sudo install -m 0755 /tmp/lzfse/build/lzfse /usr/local/bin/lzfse
           rm -rf /tmp/lzfse
